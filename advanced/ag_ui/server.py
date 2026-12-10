@@ -13,6 +13,8 @@ from typing import Any
 # Embedded HTML/JavaScript is kept readable as a single self-contained document.
 # ruff: noqa: E501
 
+MAX_CHAT_THREADS = 32
+
 
 def _event(event_type: str, **fields: Any) -> dict[str, Any]:
     return {"type": event_type, **fields}
@@ -137,7 +139,8 @@ async def run_case_events(case: dict[str, Any], gateway: Any, trace: Any,
         queue.put_nowait(event)
 
     run_id = f"run-{uuid.uuid4().hex[:12]}"
-    yield _event("RUN_STARTED", thread_id=case.get("case_id", "case"), run_id=run_id)
+    thread_id = str(uuid.uuid4())
+    yield _event("RUN_STARTED", thread_id=thread_id, run_id=run_id)
     yield _event("STATE_SNAPSHOT", snapshot={"status": "running", "timeline": [], "output": None})
 
     async def worker() -> None:
@@ -157,7 +160,7 @@ async def run_case_events(case: dict[str, Any], gateway: Any, trace: Any,
             publish(_event("TEXT_MESSAGE_START", message_id=msg_id, role="assistant"))
             publish(_event("TEXT_MESSAGE_CONTENT", message_id=msg_id, delta=_summary(output)))
             publish(_event("TEXT_MESSAGE_END", message_id=msg_id))
-            publish(_event("RUN_FINISHED", thread_id=case.get("case_id", "case"), run_id=run_id))
+            publish(_event("RUN_FINISHED", thread_id=thread_id, run_id=run_id))
         except Exception as exc:
             observed_trace.finish_pending_steps()
             publish(_event("RUN_ERROR", message=str(exc), code=type(exc).__name__))
@@ -225,6 +228,8 @@ def create_app(case_loader: Callable[[str], dict[str, Any]], gateway_factory: Ca
     from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
     from starlette.routing import Route
 
+    completed_outputs: dict[str, dict[str, Any]] = {}
+
     index_html = r"""<!doctype html>
 <meta charset="utf-8"><title>Day24 AG-UI review</title>
 <style>body{font:15px system-ui;max-width:900px;margin:2rem auto;padding:0 1rem}button,input{font:inherit;padding:.45rem}#timeline{height:18rem;overflow:auto;background:#f4f4f4;padding:1rem;white-space:pre-wrap}pre{white-space:pre-wrap}</style>
@@ -233,11 +238,11 @@ def create_app(case_loader: Callable[[str], dict[str, Any]], gateway_factory: Ca
 <p id="status">Idle</p><h2>Timeline</h2><div id="timeline"></div><h2>Output</h2><pre id="output">No output</pre>
 <section id="chat" hidden><h2>Chat</h2><form id="ask"><input id="question" value="How much refund?" aria-label="Question"><button>Ask</button></form><p id="answer"></p></section>
 <script>
-let state={status:"idle",timeline:[],output:null};
+let state={status:"idle",timeline:[],output:null},threadId=null;
 function patch(doc,ops){for(const o of ops){const parts=o.path.split('/').slice(1).map(x=>x.replaceAll('~1','/').replaceAll('~0','~'));let t=doc;for(const p of parts.slice(0,-1))t=t[p];const k=parts.at(-1);if(o.op==='add'&&k==='-')t.push(o.value);else if(o.op==='remove')Array.isArray(t)?t.splice(+k,1):delete t[k];else t[k]=o.value;}return doc;}
-function render(){statusElement.textContent=state.status;timeline.textContent=state.timeline.map(x=>JSON.stringify(x)).join('\n');output.textContent=state.output?JSON.stringify(state.output,null,2):'No output';chat.hidden=!state.output;}
-async function run(e){e.preventDefault();state={status:'running',timeline:[],output:null};render();const response=await fetch('/run',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({case_id:caseId.value})});const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});for(const block of buffer.split('\n\n').slice(0,-1)){const line=block.split('\n').find(x=>x.startsWith('data: '));if(!line)continue;const event=JSON.parse(line.slice(6));if(event.type==='STATE_SNAPSHOT')state=event.snapshot;if(event.type==='STATE_DELTA')state=patch(state,event.delta);if(event.type==='TOOL_CALL_RESULT'){try{const summary=JSON.parse(event.content);state.timeline.push({event_type:'tool_result_summary',tool_call_id:event.tool_call_id,domain:summary.domain,evidence_ref:summary.evidence_ref,retries:summary.retries});}catch(_error){state.timeline.push({event_type:'tool_result_summary',tool_call_id:event.tool_call_id});}}if(event.type==='RUN_ERROR')state.status='error';render();}buffer=buffer.split('\n\n').at(-1);}}
-async function ask(e){e.preventDefault();const response=await fetch('/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({output:state.output,question:question.value})});answer.textContent=(await response.json()).answer;}
+function render(){statusElement.textContent=state.status;timeline.textContent=state.timeline.map(x=>JSON.stringify(x)).join('\n');output.textContent=state.output?JSON.stringify(state.output,null,2):'No output';chat.hidden=!threadId;}
+async function run(e){e.preventDefault();if(state.status==='running')return;threadId=null;answer.textContent='';state={status:'running',timeline:[],output:null};render();const response=await fetch('/run',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({case_id:caseId.value})});const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});for(const block of buffer.split('\n\n').slice(0,-1)){const line=block.split('\n').find(x=>x.startsWith('data: '));if(!line)continue;const event=JSON.parse(line.slice(6));if(event.type==='STATE_SNAPSHOT')state=event.snapshot;if(event.type==='STATE_DELTA')state=patch(state,event.delta);if(event.type==='TOOL_CALL_RESULT'){try{const summary=JSON.parse(event.content);state.timeline.push({event_type:'tool_result_summary',tool_call_id:event.tool_call_id,domain:summary.domain,evidence_ref:summary.evidence_ref,retries:summary.retries});}catch(_error){state.timeline.push({event_type:'tool_result_summary',tool_call_id:event.tool_call_id});}}if(event.type==='RUN_FINISHED')threadId=event.thread_id;if(event.type==='RUN_ERROR')state.status='error';render();}buffer=buffer.split('\n\n').at(-1);}}
+async function ask(e){e.preventDefault();const currentThread=threadId;const response=await fetch('/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({threadId:currentThread,question:question.value})});const data=await response.json();if(threadId===currentThread)answer.textContent=data.answer;}
 const runForm=document.getElementById('run'),caseId=document.getElementById('case'),statusElement=document.getElementById('status'),timeline=document.getElementById('timeline'),output=document.getElementById('output'),chat=document.getElementById('chat'),question=document.getElementById('question'),answer=document.getElementById('answer');
 runForm.addEventListener('submit',run);document.getElementById('ask').addEventListener('submit',ask);render();
 </script>""".replace("__DEFAULT_CASE_ID__", escape(default_case_id, quote=True))
@@ -247,14 +252,30 @@ runForm.addEventListener('submit',run);document.getElementById('ask').addEventLi
         case = case_loader(payload["case_id"])
 
         async def body() -> AsyncIterator[str]:
+            output = None
             async for event in run_case_events(case, gateway_factory(), trace_factory(), solver):
+                if event["type"] == "STATE_DELTA":
+                    for patch in event["delta"]:
+                        if patch["path"] == "/output":
+                            output = patch["value"]
+                elif event["type"] == "RUN_FINISHED" and output is not None:
+                    completed_outputs[event["thread_id"]] = output
+                    if len(completed_outputs) > MAX_CHAT_THREADS:
+                        del completed_outputs[next(iter(completed_outputs))]
                 yield _sse(event)
 
         return StreamingResponse(body(), media_type="text/event-stream")
 
     async def chat(request: Any) -> Any:
         payload = await request.json()
-        answer = chat_answer(payload.get("output"), payload.get("question", ""))
+        thread_id, question = payload.get("threadId"), payload.get("question")
+        if not isinstance(thread_id, str) or not isinstance(question, str):
+            return JSONResponse({"answer": "A thread ID and question are required."}, status_code=400)
+        output = completed_outputs.get(thread_id)
+        if output is None:
+            return JSONResponse({"answer": "Run an investigation before asking about its result."},
+                                status_code=404)
+        answer = chat_answer(output, question)
         return JSONResponse({"answer": answer})
 
     async def index(request: Any) -> Any:

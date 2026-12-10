@@ -22,7 +22,7 @@ Input → Coordinator → Order / Payment / Shipment / Refund agents
 | Shipment | Case ID and referenced order ID | Compare delivery dates and carrier handoff time with item deadlines | `get_shipment`. Handoff delay classification and shipment evidence. |
 | Refund | Case ID and referenced order ID | Check whether a refund is pending or failed | `get_refunds`. Handoff refund status. |
 | Policy | Case ID and selected topic | Retrieve the rule governing refunds, payment, late delivery, or source precedence | `get_policy`. Handoff the policy evidence used by the result. |
-| Verifier | Draft result and case-local evidence references | Mark the final review point and associate the evidence references used | No tools. Emit `verification_completed` before the coordinator returns. The CLI enforces the output schema. |
+| Verifier | Draft result and evidence collected for the current case | Check confidence, cited references, entity IDs, refund totals, and whether status permits a refund. If a check fails, return `insufficient_evidence` for manual review. | No tools. Emit `verification_completed` with `PASS` or the failed check. The CLI validates the output schema. |
 
 ## 3. Agent communication
 
@@ -53,7 +53,7 @@ Retries are bounded and use stable idempotency keys in the existing gateway. Exh
 - `recommended_refund_brl` equals the sum of refund lines to two decimal places.
 - `no_action` carries no refund and `action_required` carries a resolution action.
 - `insufficient_evidence` has low confidence and no recommended refund.
-- Confidence stays between 0 and 1. Source conflicts state the field, both sources, selected authority, and resolution code. The schema validator checks field types and allowed values, while the report reviews these business invariants against generated cases.
+- Confidence stays between 0 and 1 and is at most 0.3 for `insufficient_evidence`. Source conflicts state the field, both sources, selected authority, and resolution code. The verifier checks the business invariants before returning the result. The CLI validates the schema before writing it.
 
 ## 7. Reproducibility
 

@@ -16,8 +16,9 @@ at `/`. The UI parses the `/run` SSE stream, applies JSON Patch state deltas, sh
 investigation timeline and output, and posts follow-up questions to `/chat`. A host can provide a case loader,
 gateway factory, trace factory and the repository's `solve_case` function, then run the
 returned Starlette app with Uvicorn. The `/run` endpoint accepts `{"case_id": "..."}` and
-streams SSE. The `/chat` endpoint accepts `{"output": ..., "question": "..."}` and answers
-from that output only.
+streams SSE. The `/chat` endpoint accepts `{"threadId": "...", "question": "..."}` and answers
+from the output saved when that investigation finished. The local demo keeps the latest 32
+completed threads in memory.
 
 The browser should apply `STATE_SNAPSHOT` and each JSON Patch `STATE_DELTA` in order. For a
 real demo, start the course mock server with `--fault-rate 0.05`, pass an observing

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
+from math import isfinite
 from typing import Any
 
 from .fallback import insufficient_evidence_output
@@ -28,9 +29,12 @@ def _rows(value: Any, *names: str) -> list[dict[str, Any]]:
 
 def _money(value: Any) -> Decimal:
     try:
-        return Decimal(str(value or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        amount = Decimal(str(value or 0))
+        if amount.is_finite():
+            return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except Exception:
-        return Decimal("0.00")
+        pass
+    return Decimal("0.00")
 
 
 def _date(value: Any) -> datetime | None:
@@ -108,6 +112,38 @@ def _entity_ids(rows: list[dict[str, Any]], *names: str) -> list[str]:
     return result
 
 
+def _verification_issue(
+    result: dict[str, Any], refs: list[str], entities: dict[str, list[str]]
+) -> str | None:
+    assessment = result["assessment"]
+    confidence = assessment["confidence"]
+    insufficient = assessment["primary_issue"] == "insufficient_evidence"
+    status = assessment["case_status"]
+    if not 0 <= confidence <= 1 or (insufficient and confidence > 0.3):
+        return "INVALID_CONFIDENCE"
+    cited = set(result["evidence_refs"])
+    if cited - set(refs) or (not insufficient and not cited):
+        return "UNSUPPORTED_EVIDENCE_REFS"
+    if any(set(ids) - set(entities.get(key, []))
+           for key, ids in result["affected_entities"].items()):
+        return "UNSUPPORTED_ENTITY"
+    financial = result["financial_resolution"]
+    total = financial["recommended_refund_brl"]
+    lines = financial["refund_lines"]
+    amounts = [line["amount_brl"] for line in lines]
+    if any(not isfinite(amount) or amount < 0 for amount in [total, *amounts]):
+        return "INVALID_REFUND_AMOUNT"
+    if sum((_money(amount) for amount in amounts), Decimal("0")) != _money(total):
+        return "REFUND_TOTAL_MISMATCH"
+    if status != "action_required" and total > 0:
+        return "REFUND_WITHOUT_ACTION"
+    if status == "action_required" and not result["resolution_actions"]:
+        return "MISSING_RESOLUTION_ACTION"
+    if insufficient and status != "needs_investigation":
+        return "INVALID_INSUFFICIENT_EVIDENCE_STATUS"
+    return None
+
+
 async def solve_case(
     case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter
 ) -> dict[str, Any]:
@@ -168,7 +204,7 @@ async def solve_case(
             "assessment": {
                 "primary_issue": issue,
                 "case_status": status,
-                "confidence": max(0.0, min(1.0, confidence)),
+                "confidence": confidence,
             },
             "affected_entities": {
                 key: list(dict.fromkeys(value)) for key, value in entities.items()
@@ -187,29 +223,33 @@ async def solve_case(
             "resolution_actions": ["ESCALATE_TO_MANUAL_REVIEW"],
         }
 
-    if not order_id:
-        result = insufficient_evidence_output(cid, reason="MISSING_ORDER_ID")
+    def finalize(result: dict[str, Any], decision: str = "PASS") -> dict[str, Any]:
+        reason = _verification_issue(result, refs, entities)
+        if reason:
+            result = insufficient_evidence_output(cid, reason=reason, evidence_refs=refs)
+            decision = reason
         trace.emit(
             case_id=cid,
             event_type="verification_completed",
             actor="verifier",
-            decision_code="INSUFFICIENT_EVIDENCE",
+            decision_code=decision,
+            evidence_refs=result["evidence_refs"],
         )
         return result
 
+    if not order_id:
+        return finalize(insufficient_evidence_output(cid, reason="MISSING_ORDER_ID"),
+                        "INSUFFICIENT_EVIDENCE")
+
     order_ev = await call("order-agent", "get_order", order_id=str(order_id))
     order = _data(order_ev)
-    if order.get("found") is False:
-        result = insufficient_evidence_output(cid, reason="ORDER_NOT_FOUND", evidence_refs=refs)
-        trace.emit(
-            case_id=cid,
-            event_type="verification_completed",
-            actor="verifier",
-            decision_code="INSUFFICIENT_EVIDENCE",
-            evidence_refs=refs[:30],
+    if order.get("found") is False or order.get("order_id") != str(order_id):
+        reason = "ORDER_NOT_FOUND" if order.get("found") is False else "ORDER_ID_UNVERIFIED"
+        return finalize(
+            insufficient_evidence_output(cid, reason=reason, evidence_refs=refs),
+            "INSUFFICIENT_EVIDENCE",
         )
-        return result
-    entities["order_ids"] = [str(order_id)]
+    entities["order_ids"] = [order["order_id"]]
     items_ev = await call("order-agent", "get_order_items", order_id=str(order_id))
     items = _rows(_data(items_ev), "items")
     entities["item_ids"] = _entity_ids(items, "item_id", "id")
@@ -421,11 +461,4 @@ async def solve_case(
         decision_code=issue.upper(),
         evidence_refs=[policy_ev["evidence_ref"]],
     )
-    trace.emit(
-        case_id=cid,
-        event_type="verification_completed",
-        actor="verifier",
-        decision_code="PASS",
-        evidence_refs=list(dict.fromkeys(refs))[:30],
-    )
-    return result
+    return finalize(result)

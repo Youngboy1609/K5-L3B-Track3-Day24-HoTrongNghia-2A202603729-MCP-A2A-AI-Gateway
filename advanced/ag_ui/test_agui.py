@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
+import httpx2
 from advanced.ag_ui.server import apply_json_patch, chat_answer, create_app, run_case_events
 
 
@@ -112,3 +114,35 @@ def test_chat_reads_only_existing_output():
     assert "12.50" in chat_answer(output, "How much refund?")
     assert "seller" in chat_answer(output, "who is responsible?")
     assert chat_answer(None, "anything")
+
+
+def test_chat_uses_the_output_from_the_requested_thread():
+    async def exercise():
+        async def solver(case, *_args):
+            return {"case_id": case["case_id"], "financial_resolution": {
+                "recommended_refund_brl": case["amount"],
+            }}
+
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=create_app(
+            {"C1": {"case_id": "C1", "amount": 12.5},
+             "C2": {"case_id": "C2", "amount": 42}}.__getitem__,
+            FakeGateway, FakeTrace, solver,
+        )), base_url="http://app") as client:
+            threads = []
+            for case_id in ("C1", "C2", "C1"):
+                response = await client.post("/run", json={"case_id": case_id})
+                events = [json.loads(line[6:]) for line in response.text.splitlines()
+                          if line.startswith("data: ")]
+                assert events[0]["thread_id"] == events[-1]["thread_id"]
+                threads.append(events[0]["thread_id"])
+            assert len(set(threads)) == 3
+            for thread, expected in zip(threads, ("12.50", "42.00", "12.50"), strict=True):
+                answer = await client.post("/chat", json={"threadId": thread, "question": "Refund?",
+                    "output": {"financial_resolution": {"recommended_refund_brl": 999}}})
+                assert expected in answer.json()["answer"]
+                assert "999" not in answer.json()["answer"]
+            missing = await client.post("/chat", json={"threadId": "unknown", "question": "Refund?"}
+                                        )
+            assert missing.status_code == 404
+
+    asyncio.run(exercise())
