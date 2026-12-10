@@ -2,6 +2,8 @@
 
 Fork: https://github.com/Youngboy1609/K5-L3B-Track3-Day24-HoTrongNghia-2A202603729-MCP-A2A-AI-Gateway
 
+Lớp L3B. Các số liệu dưới đây lấy từ bộ case `olist-v2` do đề cung cấp.
+
 ## 0. Dự đoán (viết và commit TRƯỚC khi chạy thí nghiệm)
 
 Commit dự đoán: `2ed5cda` (created before any `fault=...` run)
@@ -49,7 +51,7 @@ Trong `server_503_twice`, naive crash sau một server call, còn resilient hoà
 
 ### 3.1 `L3A_MOCK_007` · `insufficient_evidence`
 
-Khách nói đã trả tiền nhưng chưa nhận phản hồi về đơn `17730abfa8d9d28e57620c6e99043790`. `order-agent` gọi `get_order`; gateway trả evidence `ev_MOCK_W6cateMT6Ui-7jsnbNjvknLldDdT5cfD`. Dữ liệu đánh dấu order không tìm thấy, nên workflow dùng evidence về sự vắng mặt để trả `insufficient_evidence`, confidence `0.2`, không đề xuất hoàn tiền. Coordinator không suy diễn từ lời khách rằng đã có khoản thanh toán.
+Khách nói đã trả tiền nhưng chưa nhận phản hồi về đơn `17730abfa8d9d28e57620c6e99043790`. `order-agent` gọi `get_order`; gateway trả evidence `ev_MOCK_KQmVOy6n0EjhxHL5IkwMLPYCbtLuVbeD`. Dữ liệu đánh dấu order không tìm thấy, nên workflow dùng evidence về sự vắng mặt để trả `insufficient_evidence`, confidence `0.2`, không đề xuất hoàn tiền. Coordinator không suy diễn từ lời khách rằng đã có khoản thanh toán.
 
 ### 3.2 `L3A_MOCK_021` · `data_conflicts`
 

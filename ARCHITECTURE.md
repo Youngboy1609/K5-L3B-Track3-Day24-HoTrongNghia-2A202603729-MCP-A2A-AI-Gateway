@@ -1,6 +1,6 @@
 # Architecture Record · Day 24 · Track 3
 
-This submission is for the L3B fork. The starter keeps fixed contract identifiers such as `day24-l3a-output-v2` and `L3A_MOCK_...`; these remain unchanged so outputs match the supplied schema and cases.
+The fork name identifies class L3B. The implementation and experiments use the course starter's `olist-v2` case set and its `day24-l3a-output-v2` output contract.
 
 ## 1. System overview
 

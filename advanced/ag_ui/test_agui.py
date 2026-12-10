@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from advanced.ag_ui.server import apply_json_patch, chat_answer, run_case_events
+from advanced.ag_ui.server import apply_json_patch, chat_answer, create_app, run_case_events
 
 
 class FakeStats:
@@ -27,21 +27,27 @@ class FakeGateway:
 
 class FakeTrace:
     def emit(self, **kwargs):
-        fields = {"event_type": kwargs["event_type"], "actor": kwargs["actor"]}
-        if kwargs.get("decision_code"):
-            fields["decision_code"] = kwargs["decision_code"]
-        return fields
+        return kwargs
 
 
 async def good_solver(case, gateway, trace):
     trace.emit(case_id=case["case_id"], event_type="task_assigned", actor="coordinator",
-               decision_code="LOOKUP")
+               target="order-agent", decision_code="LOOKUP")
     await gateway.call("get_order", case_id=case["case_id"], order_id="o1")
     trace.emit(case_id=case["case_id"], event_type="handoff", actor="order-agent",
-               decision_code="DONE")
+               target="coordinator", decision_code="DONE")
+    trace.emit(case_id=case["case_id"], event_type="verification_completed", actor="verifier")
     return {"case_id": case["case_id"], "assessment": {"primary_issue": "unsupported_claim"},
             "financial_resolution": {"recommended_refund_brl": 0.0},
             "root_cause_analysis": {"responsible_parties": []}, "evidence_refs": ["ev_demo"]}
+
+
+def test_index_prefills_case_from_active_manifest():
+    app = create_app(dict.__getitem__, FakeGateway, FakeTrace, good_solver,
+                     default_case_id="L3B_SAMPLE_042")
+    response = asyncio.run(app.routes[0].endpoint(None))
+    assert b'id="case" value="L3B_SAMPLE_042"' in response.body
+    assert b'L3A_MOCK_001' not in response.body
 
 
 def test_run_event_order_and_safe_tool_summary():
@@ -53,7 +59,13 @@ def test_run_event_order_and_safe_tool_summary():
     types = [event["type"] for event in events]
     assert types[0] == "RUN_STARTED"
     assert types[-1] == "RUN_FINISHED"
-    assert types.index("TOOL_CALL_START") < types.index("TOOL_CALL_RESULT")
+    assert [event for event in types if event.startswith("TOOL_CALL_")] == [
+        "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT",
+    ]
+    steps = [event for event in events if event["type"].startswith("STEP_")]
+    assert [(event["type"], event["step_name"]) for event in steps] == [
+        ("STEP_STARTED", "LOOKUP"), ("STEP_FINISHED", "LOOKUP"),
+    ]
     result = next(event for event in events if event["type"] == "TOOL_CALL_RESULT")
     assert "ev_demo" in result["content"]
     assert "data" not in result["content"]
@@ -72,11 +84,15 @@ def test_state_snapshot_and_deltas_reconstruct_done_output():
             state = apply_json_patch(state, event["delta"])
     assert state["status"] == "done"
     assert state["output"]["case_id"] == "C2"
-    assert {"task_assigned", "handoff"}.issubset({e["event_type"] for e in state["timeline"]})
+    assert [event["event_type"] for event in state["timeline"]] == [
+        "case_received", "task_assigned", "handoff", "verification_completed", "case_finalized",
+    ]
 
 
 def test_solver_error_finishes_with_run_error():
-    async def broken(*args):
+    async def broken(case, gateway, trace):
+        trace.emit(case_id=case["case_id"], event_type="task_assigned", actor="coordinator",
+                   target="order-agent", decision_code="LOOKUP")
         raise RuntimeError("solver unavailable")
 
     async def collect():
@@ -86,6 +102,7 @@ def test_solver_error_finishes_with_run_error():
     events = asyncio.run(collect())
     assert events[-1]["type"] == "RUN_ERROR"
     assert "solver unavailable" in events[-1]["message"]
+    assert events[-2] == {"type": "STEP_FINISHED", "step_name": "LOOKUP"}
 
 
 def test_chat_reads_only_existing_output():

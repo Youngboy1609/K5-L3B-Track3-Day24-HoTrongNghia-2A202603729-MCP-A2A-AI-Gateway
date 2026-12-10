@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable
 from copy import deepcopy
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -85,19 +87,29 @@ class ObservingTrace:
     def __init__(self, inner: Any, publish: Callable[[dict[str, Any]], None]) -> None:
         self._inner = inner
         self._publish = publish
+        self._steps: dict[tuple[str, str], deque[str]] = defaultdict(deque)
 
     def emit(self, **kwargs: Any) -> dict[str, Any]:
         event = self._inner.emit(**kwargs)
         event_type = event["event_type"]
         if event_type == "task_assigned":
-            self._publish(_event("STEP_STARTED", step_name=event.get("decision_code", "task")))
+            name = event.get("decision_code", "task")
+            self._steps[(event["actor"], event.get("target", ""))].append(name)
+            self._publish(_event("STEP_STARTED", step_name=name))
         elif event_type == "handoff":
-            self._publish(_event("STEP_FINISHED", step_name=event.get("decision_code", "handoff")))
+            steps = self._steps.get((event.get("target", ""), event["actor"]))
+            if steps:
+                self._publish(_event("STEP_FINISHED", step_name=steps.popleft()))
         self._publish(_event("STATE_DELTA", delta=[{"op": "add", "path": "/timeline/-",
                                                     "value": {key: event[key] for key in (
                                                         "actor", "event_type", "decision_code"
                                                     ) if key in event}}]))
         return event
+
+    def finish_pending_steps(self) -> None:
+        for steps in self._steps.values():
+            while steps:
+                self._publish(_event("STEP_FINISHED", step_name=steps.popleft()))
 
 
 def _summary(output: dict[str, Any]) -> str:
@@ -129,10 +141,14 @@ async def run_case_events(case: dict[str, Any], gateway: Any, trace: Any,
     yield _event("STATE_SNAPSHOT", snapshot={"status": "running", "timeline": [], "output": None})
 
     async def worker() -> None:
+        observed_trace = ObservingTrace(trace, publish)
         try:
             observed_gateway = ObservingGateway(gateway, publish)
-            observed_trace = ObservingTrace(trace, publish)
+            case_id = case["case_id"]
+            observed_trace.emit(case_id=case_id, event_type="case_received", actor="coordinator")
             output = await solver(case, observed_gateway, observed_trace)
+            observed_trace.finish_pending_steps()
+            observed_trace.emit(case_id=case_id, event_type="case_finalized", actor="coordinator")
             publish(_event("STATE_DELTA", delta=[{"op": "replace", "path": "/output",
                                                   "value": output}]))
             publish(_event("STATE_DELTA", delta=[{"op": "replace", "path": "/status",
@@ -143,6 +159,7 @@ async def run_case_events(case: dict[str, Any], gateway: Any, trace: Any,
             publish(_event("TEXT_MESSAGE_END", message_id=msg_id))
             publish(_event("RUN_FINISHED", thread_id=case.get("case_id", "case"), run_id=run_id))
         except Exception as exc:
+            observed_trace.finish_pending_steps()
             publish(_event("RUN_ERROR", message=str(exc), code=type(exc).__name__))
         finally:
             await queue.put(None)
@@ -201,7 +218,8 @@ def chat_answer(output: dict[str, Any] | None, question: str) -> str:
 
 
 def create_app(case_loader: Callable[[str], dict[str, Any]], gateway_factory: Callable[[], Any],
-               trace_factory: Callable[[], Any], solver: Callable[..., Any]) -> Any:
+               trace_factory: Callable[[], Any], solver: Callable[..., Any], *,
+               default_case_id: str = "") -> Any:
     """Create a small Starlette app exposing POST /run and POST /chat."""
     from starlette.applications import Starlette
     from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -211,17 +229,18 @@ def create_app(case_loader: Callable[[str], dict[str, Any]], gateway_factory: Ca
 <meta charset="utf-8"><title>Day24 AG-UI review</title>
 <style>body{font:15px system-ui;max-width:900px;margin:2rem auto;padding:0 1rem}button,input{font:inherit;padding:.45rem}#timeline{height:18rem;overflow:auto;background:#f4f4f4;padding:1rem;white-space:pre-wrap}pre{white-space:pre-wrap}</style>
 <h1>Case investigation</h1>
-<form id="run"><input id="case" value="L3A_MOCK_001" aria-label="Case ID"><button>Run</button></form>
+<form id="run"><input id="case" value="__DEFAULT_CASE_ID__" aria-label="Case ID" required><button>Run</button></form>
 <p id="status">Idle</p><h2>Timeline</h2><div id="timeline"></div><h2>Output</h2><pre id="output">No output</pre>
 <section id="chat" hidden><h2>Chat</h2><form id="ask"><input id="question" value="How much refund?" aria-label="Question"><button>Ask</button></form><p id="answer"></p></section>
 <script>
 let state={status:"idle",timeline:[],output:null};
 function patch(doc,ops){for(const o of ops){const parts=o.path.split('/').slice(1).map(x=>x.replaceAll('~1','/').replaceAll('~0','~'));let t=doc;for(const p of parts.slice(0,-1))t=t[p];const k=parts.at(-1);if(o.op==='add'&&k==='-')t.push(o.value);else if(o.op==='remove')Array.isArray(t)?t.splice(+k,1):delete t[k];else t[k]=o.value;}return doc;}
-function render(){status.textContent=state.status;timeline.textContent=state.timeline.map(x=>JSON.stringify(x)).join('\n');output.textContent=state.output?JSON.stringify(state.output,null,2):'No output';chat.hidden=!state.output;}
+function render(){statusElement.textContent=state.status;timeline.textContent=state.timeline.map(x=>JSON.stringify(x)).join('\n');output.textContent=state.output?JSON.stringify(state.output,null,2):'No output';chat.hidden=!state.output;}
 async function run(e){e.preventDefault();state={status:'running',timeline:[],output:null};render();const response=await fetch('/run',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({case_id:caseId.value})});const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});for(const block of buffer.split('\n\n').slice(0,-1)){const line=block.split('\n').find(x=>x.startsWith('data: '));if(!line)continue;const event=JSON.parse(line.slice(6));if(event.type==='STATE_SNAPSHOT')state=event.snapshot;if(event.type==='STATE_DELTA')state=patch(state,event.delta);if(event.type==='TOOL_CALL_RESULT'){try{const summary=JSON.parse(event.content);state.timeline.push({event_type:'tool_result_summary',tool_call_id:event.tool_call_id,domain:summary.domain,evidence_ref:summary.evidence_ref,retries:summary.retries});}catch(_error){state.timeline.push({event_type:'tool_result_summary',tool_call_id:event.tool_call_id});}}if(event.type==='RUN_ERROR')state.status='error';render();}buffer=buffer.split('\n\n').at(-1);}}
 async function ask(e){e.preventDefault();const response=await fetch('/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({output:state.output,question:question.value})});answer.textContent=(await response.json()).answer;}
-runForm=document.getElementById('run');caseId=document.getElementById('case');status=document.getElementById('status');timeline=document.getElementById('timeline');output=document.getElementById('output');chat=document.getElementById('chat');question=document.getElementById('question');answer=document.getElementById('answer');runForm.addEventListener('submit',run);document.getElementById('ask').addEventListener('submit',ask);render();
-</script>"""
+const runForm=document.getElementById('run'),caseId=document.getElementById('case'),statusElement=document.getElementById('status'),timeline=document.getElementById('timeline'),output=document.getElementById('output'),chat=document.getElementById('chat'),question=document.getElementById('question'),answer=document.getElementById('answer');
+runForm.addEventListener('submit',run);document.getElementById('ask').addEventListener('submit',ask);render();
+</script>""".replace("__DEFAULT_CASE_ID__", escape(default_case_id, quote=True))
 
     async def run(request: Any) -> Any:
         payload = await request.json()

@@ -47,7 +47,8 @@ async def serve(root: Path, host: str, port: int) -> None:
         def trace_factory():
             return TraceWriter(trace_path, contracts)
 
-        app = create_app(case_loader, gateway_factory, trace_factory, solve_case)
+        app = create_app(case_loader, gateway_factory, trace_factory, solve_case,
+                         default_case_id=case_set.case_ids[0])
         config = uvicorn.Config(app, host=host, port=port, log_level="info")
         await uvicorn.Server(config).serve()
 
