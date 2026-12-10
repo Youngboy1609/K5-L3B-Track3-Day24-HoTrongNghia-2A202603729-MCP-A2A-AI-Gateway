@@ -1,5 +1,7 @@
 # Architecture Record · Day 24 · Track 3
 
+This submission is for the L3B fork. The starter keeps fixed contract identifiers such as `day24-l3a-output-v2` and `L3A_MOCK_...`; these remain unchanged so outputs match the supplied schema and cases.
+
 ## 1. System overview
 
 `day24 run` loads one complaint at a time and calls `solve_case`. The coordinator sends case scoped requests through `ResilientGateway` to the MCP Evidence Gateway. Specialist responsibilities are represented by named actors and observable task, tool-consumption, and handoff events. The policy agent supplies the applicable business rule. The workflow emits a verifier event, then the CLI validates the output schema and writes the result and trace.
@@ -45,7 +47,7 @@ Retries are bounded and use stable idempotency keys in the existing gateway. Exh
 
 ## 6. Output invariants
 
-- Output matches the L3A output schema and its `case_id` matches the input.
+- Output matches the course-provided `day24-l3a-output-v2` schema and its `case_id` matches the input.
 - Every evidence reference is obtained through the MCP gateway for the current case and appears in a `tool_result_consumed` trace event.
 - Referenced order, item, seller, payment, and shipment IDs come from evidence returned for this case.
 - `recommended_refund_brl` equals the sum of refund lines to two decimal places.

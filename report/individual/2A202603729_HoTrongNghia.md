@@ -1,6 +1,6 @@
 # Báo cáo Day 24 · Track 3 · Ho Trong Nghia · 2A202603729
 
-Fork: https://github.com/Youngboy1609/K5-L3A-Track3-Day24-HoTrongNghia-2A202603729-MCP-A2A-AI-Gateway
+Fork: https://github.com/Youngboy1609/K5-L3B-Track3-Day24-HoTrongNghia-2A202603729-MCP-A2A-AI-Gateway
 
 ## 0. Dự đoán (viết và commit TRƯỚC khi chạy thí nghiệm)
 
